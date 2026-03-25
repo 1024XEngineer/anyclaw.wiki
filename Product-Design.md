@@ -340,3 +340,6 @@ AnyClaw 在 OpenClaw 基础上完成三项关键升级：
 > AnyClaw = OpenClaw + 应用平台 + 多 Agent 协作 + 可视化体验
 
 ---
+请参考 Issue [#31](https://github.com/1024XEngineer/anyclaw/issues/31)。
+请参考 Issue [#32](https://github.com/1024XEngineer/anyclaw/issues/32)。
+请参考 Issue [#34](https://github.com/1024XEngineer/anyclaw/issues/34)。
