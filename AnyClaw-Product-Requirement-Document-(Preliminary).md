@@ -359,3 +359,6 @@ AnyClaw 的核心是：
 > AnyClaw = AI Agent 应用平台 + 多 Agent 协作系统
 
 ---
+请参考 Issue [#31](https://github.com/1024XEngineer/anyclaw/issues/31)。
+请参考 Issue [#32](https://github.com/1024XEngineer/anyclaw/issues/32)。
+请参考 Issue [#34](https://github.com/1024XEngineer/anyclaw/issues/34)。
