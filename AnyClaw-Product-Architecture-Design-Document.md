@@ -17,7 +17,7 @@
 | 插件与扩展层 | 负责插件和扩展的加载、注册与接入，把外部能力挂入系统 | `pkg/plugin/` `pkg/extension/` `plugins/` `extensions/` |
 | 状态与治理层（含运维） | 提供配置、密钥、记忆、结构化数据、审计、策略、沙箱边界，以及日志、健康检查、定时任务、引导和诊断能力 | `pkg/config/` `pkg/secrets/` `pkg/memory/` `pkg/qmd/` `pkg/audit/` `pkg/security/` `pkg/tools/policy.go` `pkg/tools/sandbox.go` `pkg/observability/` `pkg/cron/` `pkg/setup/`<br /> |
 
-![image-20260411220052971](C:\Users\11\AppData\Roaming\Typora\typora-user-images\image-20260411220052971.png)
+<img width="1257" height="724" alt="微信图片_20260411213913_1422_1781" src="https://github.com/user-attachments/assets/7b517c15-9545-459d-96b0-1496131f7b26" />
 
 ## 2. 大模块架构
 
