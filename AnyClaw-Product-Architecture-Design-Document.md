@@ -1,7 +1,8 @@
 # AnyClaw 架构设计文档
 
 > 目标：
-> AnyClaw 的目标，是构建一个本地优先、可控执行、可扩展协作的 AI Agent 系统。用户只需要面向一个主 Agent 提出任务，系统就在背后统一完成多入口接入、上下文管理、请求路由、模型选择、工具调用以及主/子代理协作，并最终把结果回流给用户。它要解决的不是“让 AI 更会聊天”，而是“让 AI 真正能够在真实工作区和真实渠道中完成任务”。
+>
+> AnyClaw 的目标，是构建一个基于openclaw并实现二级路由持久子代理的，具有云端 skill 库、自动路由机制和静默安装能力的，本地优先、可控执行、可扩展协作的 AI Agent 系统。用户只需要面向一个主 Agent 提出任务，系统就在背后统一完成，并最终把结果回流给用户，让 AI 真正能够在真实工作区和真实渠道中完成任务，让用户更便捷。
 
 ## 1. 总体架构
 
@@ -17,7 +18,7 @@
 | 插件与扩展层 | 负责插件和扩展的加载、注册与接入，把外部能力挂入系统 | `pkg/plugin/` `pkg/extension/` `plugins/` `extensions/` |
 | 状态与治理层（含运维） | 提供配置、密钥、记忆、结构化数据、审计、策略、沙箱边界，以及日志、健康检查、定时任务、引导和诊断能力 | `pkg/config/` `pkg/secrets/` `pkg/memory/` `pkg/qmd/` `pkg/audit/` `pkg/security/` `pkg/tools/policy.go` `pkg/tools/sandbox.go` `pkg/observability/` `pkg/cron/` `pkg/setup/`<br /> |
 
-<img width="1257" height="724" alt="微信图片_20260411213913_1422_1781" src="https://github.com/user-attachments/assets/7b517c15-9545-459d-96b0-1496131f7b26" />
+
 
 ## 2. 大模块架构
 
@@ -53,28 +54,37 @@
 ```mermaid
 flowchart LR
     subgraph SRC[输入来源]
-        U[用户/外部系统]
+        USER[用户 / 外部系统]
     end
 
-    subgraph INPUT[输入层小模块]
-        direction TB
+    subgraph IN[输入层]
         CLI[CLI 入口]
-        CH[渠道适配器]
-        CM[渠道抽象与管理]
-        NORM[输入标准化]
+
+        CH[渠道适配器、管理]
+
+        WEB[Web / Client 入口\nHTTP / WS ]
+
+        NORM[输入标准化\nInput Normalizer]
     end
 
     subgraph NEXT[后续层]
-        GW[网关层]
+        GW[网关层 / Gateway]
     end
 
-    U -->|本地命令| CLI
-    U -->|渠道消息/事件| CH
-    CH -->|适配协议| CM
-    CLI -->|转换请求| NORM
-    CM -->|统一输入对象| NORM
-    NORM -->|标准请求| GW
+    USER --> CLI
+    USER --> CH
+    USER --> WEB
+
+    CLI -->|本地命令| NORM
+    CH -->|消息 / 事件| NORM
+    WEB -->|请求 / 交互| NORM
+
+    NORM -->|标准请求 RunRequest| GW
 ```
+
+
+
+
 
 #### 小模块泳道图
 
@@ -364,45 +374,70 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     subgraph UP[上游]
-        ROUTE[路由层]
+        ROUTE[路由层 / Gateway]
     end
 
-    subgraph CORE[运行层完整小模块]
+    subgraph STATE[状态层]
+        STORE[Session / History / Memory / Working State Store]
+    end
+
+    subgraph CORE[运行层]
         BOOT[Runtime Bootstrap]
         CTRL[Runtime Controller]
-        CTX[Context Runtime / Context Loader]
-        PROMPT[Prompt Builder]
-        SELECT[Capability Binding / Tool Selector]
-        MAIN[Main Agent]
-        LOOP[Agent Loop]
-        ORCH[Orchestrator]
-        PERSIST[PersistentSubagentRegistry*]
-        TEMP[TemporarySubagentManager*]
+
+        subgraph INPUT[LLM输入构建层]
+            CB[Context Builder]
+            CL[State Loader / Context Loader]
+            PB[Prompt Builder]
+            TB[Capability Binding / Tool Binding]
+        end
+
+        subgraph EXEC[执行层]
+            LOOP[Agent Loop / Harness]
+            MAIN[Main Agent]
+            ORCH[Orchestrator]
+            PERSIST[Persistent Subagent Registry]
+            TEMP[Temporary Subagent Manager]
+        end
+
+        RESP[Result Assembler / Return]
     end
 
-    subgraph DOWN[能力层]
-        CAP[Tools / Skills / MCP / LLM / Plugins]
+    subgraph CAPS[能力层]
+        CAP[Tools / Skills / MCP / Plugins / External LLM]
     end
 
-    ROUTE -->|交付 RunRequest| BOOT
-    BOOT -->|初始化 config / secrets / memory / qmd / skills / tools / plugins / llm| CTRL
-    CTRL -->|读取 session / history / working dir| CTX
-    CTX -->|读取 bootstrap / 压缩历史 / 控制 token| PROMPT
-    PROMPT -->|拼接 system prompt| SELECT
-    SELECT -->|筛选能力并生成 tool defs| MAIN
-    MAIN --> LOOP
+    ROUTE -->|RunRequest| BOOT
+    BOOT -->|初始化 config / secrets / llm / tools / skills / plugins / memory| CTRL
+
+    CTRL -->|读取运行状态| STORE
+    STORE --> CL
+    CL --> PB
+    PB --> TB
+    TB -->|生成context（messages）+ tool defs| LOOP
+
+    LOOP -->|调用主代理| MAIN
+    MAIN -->|action / tool_call / agent_call / finish| LOOP
+
+    LOOP -->|读写消息 / 工具结果 / 中间状态| STORE
+
     LOOP -->|调用能力| CAP
-    CAP -->|模型结果 / 工具结果| LOOP
-    LOOP -->|主代理直接完成| MAIN
+    CAP -->|tool result / model result| LOOP
+
     LOOP -->|需要协作| ORCH
     ORCH -->|调度持久子代理| PERSIST
     ORCH -->|调度临时子代理| TEMP
-    PERSIST -->|调用能力| CAP
-    TEMP -->|调用能力| CAP
-    PERSIST -->|结果回流| MAIN
-    TEMP -->|结果回流| MAIN
-    ORCH -->|编排结果| MAIN
-    MAIN -->|统一汇总返回| CTRL
+
+    PERSIST -->|执行能力| CAP
+    TEMP -->|执行能力| CAP
+
+    PERSIST -->|结果回流| ORCH
+    TEMP -->|结果回流| ORCH
+    ORCH -->|协作结果回注| LOOP
+
+    LOOP -->|final answer / final state| RESP
+    RESP --> CTRL
+    CTRL -->|RunResult| ROUTE
 ```
 
 #### 完整运行层泳道图
@@ -669,11 +704,6 @@ type RuntimeState struct {
     // 网关客户端、本地 agent/controller、配置、工作目录、sessionID 等运行态字段
 }
 
-func runInteractive(ctx context.Context, state *RuntimeState)
-func runGatewayClientInteractive(ctx context.Context, state *RuntimeState)
-func runStateTask(ctx context.Context, state *RuntimeState, input string) (string, error)
-func runRootCommandGatewayFirst(ctx context.Context, args []string) error
-
 ```
 
 **3. 模块详解**
@@ -690,15 +720,11 @@ CLI 会根据启动方式进入不同分支，例如本地交互模式、任务�
 
 ```
 type Adapter interface {
-    Name() string
-    Enabled() bool
-    Run(ctx context.Context, handle InboundHandler) error
-    Status() Status
+
 }
 
 type StreamAdapter interface {
-    Adapter
-    RunStream(ctx context.Context, handle StreamChunkHandler) error
+
 }
 
 type TelegramAdapter struct{}
@@ -707,11 +733,6 @@ type DiscordAdapter struct{}
 type WhatsAppAdapter struct{}
 type SignalAdapter struct{}
 
-func (a *TelegramAdapter) Run(ctx context.Context, runMessage InboundHandler) error
-func (a *SlackAdapter) Run(ctx context.Context, handle InboundHandler) error
-func (a *DiscordAdapter) Run(ctx context.Context, handle InboundHandler) error
-func (a *WhatsAppAdapter) HandleInbound(ctx context.Context, source string, text string, messageID string, profileName string, handle InboundHandler) (string, string, error)
-func (a *SignalAdapter) Run(ctx context.Context, handle InboundHandler) error
 
 ```
 
@@ -732,12 +753,7 @@ type InboundHandler func(ctx context.Context, sessionID string, message string, 
 type StreamChunkHandler func(ctx context.Context, sessionID string, message string, meta map[string]string, onChunk func(chunk string) error) (string, error)
 
 type Status struct {
-    Name         string
-    Enabled      bool
-    Running      bool
-    Healthy      bool
-    LastError    string
-    LastActivity time.Time
+
 }
 
 type BaseAdapter struct {
@@ -748,10 +764,6 @@ type Manager struct {
     // adapters []Adapter
 }
 
-func NewBaseAdapter(name string, enabled bool) BaseAdapter
-func NewManager(adapters ...Adapter) *Manager
-func (m *Manager) Run(ctx context.Context, handle InboundHandler)
-func (m *Manager) Statuses() []Status
 
 ```
 
@@ -769,28 +781,11 @@ func (m *Manager) Statuses() []Status
 
 ```
 type RouteRequest struct {
-    Channel  string
-    Source   string
-    Text     string
-    ThreadID string
-    IsGroup  bool
-    GroupID  string
+
 }
 
 type RouteDecision struct {
-    Key         string
-    SessionMode string
-    SessionID   string
-    QueueMode   string
-    ReplyBack   bool
-    Title       string
-    MatchedRule string
-    Agent       string
-    Org         string
-    Project     string
-    Workspace   string
-    IsThread    bool
-    ThreadID    string
+
 }
 
 ```
@@ -817,24 +812,9 @@ type Server struct {
 }
 
 type Status struct {
-    OK         bool
-    Status     string
-    Version    string
-    Provider   string
-    Model      string
-    Address    string
-    WorkingDir string
-    WorkDir    string
-    Sessions   int
-    Events     int
-    Skills     int
-    Tools      int
-    Secured    bool
-    Users      int
+
 }
 
-func New(app *runtime.App) (*Server, error)
-func (s *Server) Run(ctx context.Context) error
 
 ```
 
@@ -852,37 +832,15 @@ Store 负责持久化保存 session、task、approval、event、tool activity、
 
 ```
 type Session struct {
-    ID            string
-    Title         string
-    Agent         string
-    Org           string
-    Project       string
-    Workspace     string
-    History       []prompt.Message
-    Messages      []SessionMessage
-    SessionMode   string
-    QueueMode     string
-    Presence      string
-    Typing        bool
+
 }
 
 type Event struct {
-    ID        string
-    Type      string
-    SessionID string
-    Timestamp time.Time
-    Payload   map[string]any
+
 }
 
 type Task struct {
-    ID             string
-    Title          string
-    Input          string
-    Status         string
-    Assistant      string
-    SessionID      string
-    PlanSummary    string
-    ExecutionState *TaskExecutionState
+
 }
 
 type Approval struct {
@@ -893,17 +851,7 @@ type Store struct {
     // sessions, tasks, approvals, events, tools, audit, orgs/projects/workspaces 等
 }
 
-func NewStore(baseDir string) (*Store, error)
-func (s *Store) SaveSession(session *Session) error
-func (s *Store) GetSession(id string) (*Session, bool)
-func (s *Store) ListSessions() []*Session
-func (s *Store) AppendTask(task *Task) error
-func (s *Store) UpdateTask(task *Task) error
-func (s *Store) GetTask(id string) (*Task, bool)
-func (s *Store) AppendApproval(approval *Approval) error
-func (s *Store) UpdateApproval(approval *Approval) error
-func (s *Store) AppendEvent(event *Event) error
-func (s *Store) AppendToolActivity(activity *ToolActivityRecord) error
+
 
 ```
 
@@ -930,39 +878,14 @@ type SessionManager struct {
 }
 
 type SessionCreateOptions struct {
-    Title         string
-    AgentName     string
-    Org           string
-    Project       string
-    Workspace     string
-    SessionMode   string
-    QueueMode     string
-    ReplyBack     bool
-    SourceChannel string
-    SourceID      string
+
 }
 
 type SessionPatchOptions struct {
-    Title       string
-    Agent       string
-    Org         string
-    Project     string
-    Workspace   string
-    ReplyBack   *bool
-    SessionMode string
-    QueueMode   string
+
 }
 
-func NewSessionManager(store *Store, agent SessionAgent) *SessionManager
-func (m *SessionManager) Create(title string, agentName string, org string, project string, workspace string) (*Session, error)
-func (m *SessionManager) CreateWithOptions(opts SessionCreateOptions) (*Session, error)
-func (m *SessionManager) Get(id string) (*Session, bool)
-func (m *SessionManager) AddExchange(sessionID string, userText string, assistantText string) (*Session, error)
-func (m *SessionManager) SetUserMapping(sessionID string, userID string, userName string, replyTarget string, threadID string, transportMeta map[string]string) (*Session, error)
-func (m *SessionManager) SetPresence(sessionID string, presence string, typing bool) (*Session, error)
-func (m *SessionManager) EnqueueTurn(sessionID string) (*Session, error)
-func (m *SessionManager) PatchSession(sessionID string, opts SessionPatchOptions) (*Session, error)
-func (m *SessionManager) Abort(sessionID string) (*Session, error)
+
 
 ```
 
@@ -984,28 +907,15 @@ type TaskManager struct {
 }
 
 type TaskCreateOptions struct {
-    Title     string
-    Input     string
-    Assistant string
-    Org       string
-    Project   string
-    Workspace string
-    SessionID string
+
 }
 
 type TaskExecutionResult struct {
-    Task           *Task
-    Session        *Session
-    ToolActivities []agent.ToolActivity
+
 }
 
 func NewTaskManager(store *Store, sessions *SessionManager, runtimePool *RuntimePool, app taskAppInfo, planner taskPlanner, approvals *approvalManager, router *routing.Router, registry *plugin.Registry) *TaskManager
-func (m *TaskManager) Create(opts TaskCreateOptions) (*Task, error)
-func (m *TaskManager) List() []*Task
-func (m *TaskManager) Get(id string) (*Task, bool)
-func (m *TaskManager) Steps(taskID string) []*TaskStep
-func (m *TaskManager) MarkRejected(taskID string, stepIndex int, reason string) error
-func (m *TaskManager) Execute(ctx context.Context, taskID string) (*TaskExecutionResult, error)
+
 
 ```
 
@@ -1023,40 +933,18 @@ RuntimePool 负责按 agent / org / project / workspace 复用或创建运行时
 
 ```
 type RuntimeInfo struct {
-    Key           string
-    Agent         string
-    Org           string
-    Project       string
-    Workspace     string
-    WorkspacePath string
-    WorkDir       string
-    CreatedAt     time.Time
-    LastUsedAt    time.Time
-    SessionCount  int
-    Hits          int
-    Builds        int
-    LastReason    string
+
 }
 
 type RuntimeMetrics struct {
-    Hits      int
-    Builds    int
-    Evictions int
-    Refreshes int
+
 }
 
 type RuntimePool struct {
-    // configPath, store, runtimes, maxInstances, idleTTL, metrics
+
 }
 
-func NewRuntimePool(configPath string, store *Store, maxInstances int, idleTTL time.Duration) *RuntimePool
-func (p *RuntimePool) GetOrCreate(agentName string, org string, project string, workspaceID string) (*appRuntime.App, error)
-func (p *RuntimePool) List() []RuntimeInfo
-func (p *RuntimePool) Refresh(agentName string, org string, project string, workspaceID string)
-func (p *RuntimePool) Metrics() RuntimeMetrics
-func (p *RuntimePool) Status() PoolStatus
-func (p *RuntimePool) Invalidate(agentName string, org string, project string, workspaceID string)
-func (p *RuntimePool) InvalidateAll()
+
 
 ```
 
@@ -1081,14 +969,7 @@ func (m *approvalManager) Request(taskID string, sessionID string, stepIndex int
 func (m *approvalManager) Resolve(id string, approved bool, actor string, comment string) (*Approval, error)
 
 type AuthUser struct {
-    Name                string
-    Role                string
-    Permissions         []string
-    PermissionOverrides []string
-    Scopes              []string
-    Orgs                []string
-    Projects            []string
-    Workspaces          []string
+
 }
 
 type authMiddleware struct {
@@ -1128,36 +1009,18 @@ func (r *RateLimiter) Wrap(next http.HandlerFunc) http.HandlerFunc
 
 ```
 type RouteRequest struct {
-    Channel  string
-    Source   string
-    Text     string
-    ThreadID string
-    IsGroup  bool
-    GroupID  string
+
 }
 
 type RouteDecision struct {
-    Key         string
-    SessionMode string
-    SessionID   string
-    QueueMode   string
-    ReplyBack   bool
-    Title       string
-    MatchedRule string
-    Agent       string
-    Org         string
-    Project     string
-    Workspace   string
-    IsThread    bool
-    ThreadID    string
+
 }
 
 type Router struct {
     config config.RoutingConfig
 }
 
-func NewRouter(cfg config.RoutingConfig) *Router
-func (r *Router) Decide(req RouteRequest) RouteDecision
+
 
 ```
 
@@ -1184,32 +1047,10 @@ type Router struct {
 }
 
 type TaskIntent struct {
-    ID           string
-    Title        string
-    Input        string
-    RawInput     string
-    UserID       string
-    Workspace    string
-    Org          string
-    Project      string
-    SessionID    string
-    CreatedAt    time.Time
-    RiskLabels   []string
-    PrivacyScope string
-    DataScope    string
 }
 
 type RouteResult struct {
-    Mode             string
-    Plugin           string
-    Workflow         string
-    App              string
-    Confidence       float64
-    RequiresApproval bool
-    RiskLevel        string
-    TokenCost        int
-    Explanation      string
-    WorkflowMatch    *plugin.AppWorkflowMatch
+
 }
 
 func NewRouter(registry *plugin.Registry, config *config.Config, llmClient llm.Client, planner PlannerClient) *Router
@@ -1236,9 +1077,7 @@ func (r *Router) ClearCache()
 
 ```
 type Decision struct {
-    Provider string
-    Model    string
-    Reason   string
+
 }
 
 func DecideLLM(cfg config.LLMConfig, input string) Decision
@@ -1263,15 +1102,10 @@ type RuntimePool struct {
 }
 
 type App struct {
-    Agent        *agent.Agent
-    Orchestrator *orchestrator.Orchestrator
-    WorkDir      string
-    WorkingDir   string
+
 }
 
-func (p *RuntimePool) GetOrCreate(agentName string, org string, project string, workspaceID string) (*appRuntime.App, error)
-func (a *Agent) Run(ctx context.Context, userInput string) (string, error)
-func (a *Agent) RunStream(ctx context.Context, userInput string, onChunk func(string)) error
+
 
 ```
 
@@ -1291,19 +1125,7 @@ SkillsManager 负责加载技能并把技能暴露为统一可调用能力。
 
 ```
 type Skill struct {
-    Name           string
-    Description    string
-    Version        string
-    Commands       []Command
-    Prompts        map[string]string
-    Tools          []Tool
-    Metadata       map[string]string
-    Permissions    []string
-    Entrypoint     string
-    Source         string
-    Registry       string
-    Homepage       string
-    InstallCommand string
+
 }
 
 type SkillsManager struct {
@@ -1311,18 +1133,10 @@ type SkillsManager struct {
 }
 
 type ExecutionOptions struct {
-    AllowExec          bool
-    ExecTimeoutSeconds int
+
 }
 
-func NewSkillsManager(dir string) *SkillsManager
-func (s *SkillsManager) Load() error
-func (s *SkillsManager) Get(name string) (*Skill, bool)
-func (s *SkillsManager) List() []*Skill
-func (s *SkillsManager) RegisterTools(registry *tools.Registry, opts ExecutionOptions)
-func (s *SkillsManager) FilterEnabled(names []string) *SkillsManager
-func (s *SkillsManager) Execute(ctx context.Context, name string, input map[string]any, opts ExecutionOptions) (string, error)
-func (s *SkillsManager) GetSystemPrompts() []string
+
 
 ```
 
@@ -1342,30 +1156,13 @@ Tools Registry 负责统一注册、发现和调用系统内工具，是代理�
 type ToolFunc func(ctx context.Context, input map[string]any) (string, error)
 
 type Tool struct {
-    Name        string
-    Description string
-    InputSchema map[string]any
-    Handler     ToolFunc
-    Category    ToolCategory
-    AccessLevel ToolAccessLevel
-    Timeout     time.Duration
-    Retryable   bool
-    MaxRetries  int
+
 }
 
 type Registry struct {
     // tools, categories, cache, cacheTTL
 }
 
-func NewRegistry() *Registry
-func (r *Registry) RegisterTool(name string, desc string, schema map[string]any, handler ToolFunc)
-func (r *Registry) Register(t *Tool)
-func (r *Registry) Get(name string) (*Tool, bool)
-func (r *Registry) ListTools() []*Tool
-func (r *Registry) Call(ctx context.Context, name string, input map[string]any) (string, error)
-func (r *Registry) CallWithRetry(ctx context.Context, name string, input map[string]any, maxRetries int) (string, error)
-func (r *Registry) GetToolDefinitionsJSON() (string, error)
-func (r *Registry) List() []ToolInfo
 
 ```
 
@@ -1387,35 +1184,19 @@ type Client struct {
 }
 
 type Tool struct {
-    Name        string
-    Description string
-    InputSchema map[string]any
+
 }
 
 type Resource struct {
-    URI         string
-    Name        string
-    Description string
+
 }
 
-func NewClient(name, command string, args []string, env map[string]string) *Client
-func (c *Client) Connect(ctx context.Context) error
-func (c *Client) CallTool(ctx context.Context, name string, args map[string]any) (any, error)
-func (c *Client) ReadResource(ctx context.Context, uri string) (any, error)
-func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (any, error)
-func (c *Client) ListTools() []Tool
-func (c *Client) Close() error
+
 
 type Server struct {
     // name, version, tools, resources, prompts
 }
 
-func NewServer(name, version string) *Server
-func (s *Server) RegisterTool(tool ServerTool)
-func (s *Server) RegisterResource(res ServerResource)
-func (s *Server) RegisterPrompt(prompt ServerPrompt)
-func (s *Server) ListTools() []ServerTool
-func (s *Server) Run(ctx context.Context) error
 
 ```
 
@@ -1433,11 +1214,7 @@ LLM Wrapper / Providers 负责统一封装模型提供方调用接口，为系�
 
 ```
 type Config struct {
-    Provider    string
-    Model       string
-    APIKey      string
-    BaseURL     string
-    Temperature float64
+
 }
 
 type Client interface {
@@ -1454,13 +1231,7 @@ type ClientWrapper struct {
     // cfg, client
 }
 
-func NewClient(cfg Config) (Client, error)
-func NewClientWrapper(cfg Config) (*ClientWrapper, error)
-func (w *ClientWrapper) Chat(ctx context.Context, messages []Message, tools []ToolDefinition) (*Response, error)
-func (w *ClientWrapper) StreamChat(ctx context.Context, messages []Message, tools []ToolDefinition, onChunk func(string)) error
-func (w *ClientWrapper) SwitchProvider(provider string) error
-func (w *ClientWrapper) SwitchModel(model string) error
-func (w *ClientWrapper) SetAPIKey(apiKey string) error
+
 
 ```
 
@@ -1473,7 +1244,7 @@ func (w *ClientWrapper) SetAPIKey(apiKey string) error
 
 ## 3.5 运行层
 
-说明：本节在原有运行层描述基础上，补充当前代码中已经明确存在的上下文读取、提示词拼接、能力绑定和 Agent Loop 等基础执行模块。同时，持久/临时子代理部分保留为 AnyClaw 的差异化架构表达。
+
 
 ### 1）Runtime Bootstrap
 
@@ -1484,42 +1255,18 @@ Runtime Bootstrap 负责装配配置、密钥、存储、QMD、技能、工具�
 
 ```
 type BootEvent struct {
-    Phase   BootPhase
-    Status  string
-    Message string
-    Err     error
-    Dur     time.Duration
+
 }
 
 type BootstrapOptions struct {
-    ConfigPath         string
-    Config             *config.Config
-    Progress           BootProgress
-    WorkingDirOverride string
+
 }
 
 type App struct {
-    ConfigPath         string
-    Config             *config.Config
-    Agent              *agent.Agent
-    LLM                *llm.ClientWrapper
-    Memory             memory.MemoryBackend
-    Skills             *skills.SkillsManager
-    Tools              *tools.Registry
-    Plugins            *plugin.Registry
-    Audit              *audit.Logger
-    Orchestrator       *orchestrator.Orchestrator
-    QMD                *qmd.Client
-    SecretsManager     *secrets.ActivationManager
-    SecretsStore       *secrets.Store
-    WorkDir            string
-    WorkingDir         string
+
 }
 
-func Bootstrap(opts BootstrapOptions) (*App, error)
-func NewApp(configPath string) (*App, error)
-func NewAppFromConfig(configPath string, cfg *config.Config) (*App, error)
-func NewTargetApp(configPath string, agentName string, workingDir string) (*App, error)
+
 
 ```
 
@@ -1547,18 +1294,10 @@ Context Runtime / Context Loader 负责读取和维护运行时上下文，包�
 
 ```
 type contextRuntime struct {
-    slot          *ctxengine.ExclusiveSlot
-    estimator     ctxengine.TokenEstimator
-    maxTokens     int
-    safetyMargin  int
-    contextEngine ctxpkg.ContextEngine
+
 }
 
-func (r *contextRuntime) loadBootstrapFiles(workingDir string) ([]workspace.BootstrapFile, error)
-func (r *contextRuntime) compactHistory(ctx context.Context, history []prompt.Message, llmCaller LLMCaller) ([]prompt.Message, error)
-func (r *contextRuntime) enforceTokenLimit(systemPrompt string, history []prompt.Message) ([]prompt.Message, error)
-func (r *contextRuntime) acquire(ctx context.Context, owner string) (*contextExecution, error)
-func (r *contextRuntime) release(exec *contextExecution)
+
 
 ```
 
@@ -1640,16 +1379,7 @@ Main Agent 是运行层的统一决策中心，负责主代理对话、上下文
 
 ```
 type Config struct {
-    Name             string
-    Description      string
-    Personality      string
-    LLM              LLMCaller
-    Memory           memory.MemoryBackend
-    Skills           *skills.SkillsManager
-    Tools            *tools.Registry
-    WorkDir          string
-    WorkingDir       string
-    MaxContextTokens int
+
 }
 
 type Agent struct {
@@ -1703,11 +1433,7 @@ Orchestrator 在需要时提供多代理协作编排能力，用于组织多个�
 
 ```
 type OrchestratorConfig struct {
-    WorkDir       string
-    WorkingDir    string
-    MaxAgents     int
-    SessionTTL    time.Duration
-    AllowParallel bool
+
 }
 
 type Orchestrator struct {
@@ -1715,9 +1441,7 @@ type Orchestrator struct {
 }
 
 type OrchestratorResult struct {
-    Content string
-    Logs    []ExecutionLog
-    Stats   TaskStats
+
 }
 
 func NewOrchestrator(cfg OrchestratorConfig, llmClient agent.LLMCaller, allSkills *skills.SkillsManager, baseTools *tools.Registry, mem memory.MemoryBackend, opts ...OrchestratorOption) (*Orchestrator, error)
@@ -1739,27 +1463,14 @@ PersistentSubagentRegistry 提供持久子代理的注册、索引、匹配和�
 
 ```
 type PersistentSubagentRegistryOptions struct {
-    ConfigPath        string
-    DefaultWorkingDir string
-    LLM               agent.LLMCaller
-    BaseSkills        *skills.SkillsManager
-    BaseTools         *tools.Registry
-    SessionTTL        time.Duration
+
 }
 
 type PersistentSubagentRegistry struct {
     // entries map[string]*persistentSubagentEntry
 }
 
-func NewPersistentSubagentRegistry(cfg config.PersistentSubagentsConfig, opts PersistentSubagentRegistryOptions) (*PersistentSubagentRegistry, error)
-func (r *PersistentSubagentRegistry) Run(ctx context.Context, id string, sessionID string, history []prompt.Message, historyProvided bool, input string) (string, []agent.ToolActivity, error)
-func (r *PersistentSubagentRegistry) ClearSession(sessionID string)
-func (r *PersistentSubagentRegistry) History(id string, sessionID string) []prompt.Message
-func (r *PersistentSubagentRegistry) RecordExchange(id string, sessionID string, userInput string, response string)
-func (r *PersistentSubagentRegistry) Match(input string, preferred string) (PersistentSubagentView, string, bool)
-func (r *PersistentSubagentRegistry) List() []PersistentSubagentView
-func (r *PersistentSubagentRegistry) Get(id string) (PersistentSubagentView, bool)
-func (r *PersistentSubagentRegistry) Close()
+
 
 ```
 
@@ -1777,14 +1488,7 @@ TemporarySubagentManager 提供临时子代理的创建、复用、生命周期�
 
 ```
 type TemporarySubagentManagerOptions struct {
-    LLM             agent.LLMCaller
-    Memory          memory.MemoryBackend
-    BaseSkills      *skills.SkillsManager
-    BaseTools       *tools.Registry
-    PermissionLevel string
-    WorkDir         string
-    WorkingDir      string
-    TTL             time.Duration
+
 }
 
 type TemporarySubagentManager struct {
@@ -1813,15 +1517,7 @@ Plugin Registry 负责加载插件清单，并维护已启用插件列表
 
 ```
 type Manifest struct {
-    ID       string
-    Name     string
-    Version  string
-    Kind     string
-    Tools    []ToolSpec
-    Ingress  []IngressSpec
-    Channels []ChannelSpec
-    Apps     []AppSpec
-    // 其他 manifest 字段
+
 }
 
 type Registry struct {
@@ -1886,19 +1582,11 @@ Extension Registry 负责加载扩展清单并维护扩展注册表，尤其适�
 
 ```
 type Manifest struct {
-    ID         string
-    Name       string
-    Version    string
-    Kind       string
-    Channels   []string
-    Entrypoint string
-    Permissions []string
+
 }
 
 type Extension struct {
-    Manifest Manifest
-    Enabled  bool
-    Path     string
+
 }
 
 type Registry struct {
@@ -2030,11 +1718,7 @@ type Store struct {
     // secrets, snapshots, locks, audit, rotation policies
 }
 
-func NewStore(cfg *StoreConfig) (*Store, error)
-func (s *Store) GetSecret(key string, scope SecretScope, scopeRef string) (*SecretEntry, bool)
-func (s *Store) SetSecret(entry *SecretEntry) error
-func (s *Store) DeleteSecret(key string, scope SecretScope, scopeRef string) error
-func (s *Store) CreateSnapshot(source string) (*Snapshot, error)
+
 
 type RuntimeSnapshot struct {
     // secrets + source + metadata
@@ -2044,12 +1728,7 @@ type ActivationManager struct {
     // store, activeSnapshot, fallback, recovery 等
 }
 
-func NewActivationManager(store *Store, initialSnap *RuntimeSnapshot) *ActivationManager
-func NewActivationManagerWithFallback(store *Store, initialSnap *RuntimeSnapshot, fbCfg *FallbackConfig) *ActivationManager
-func (am *ActivationManager) ValidateStartup(cfg *StartupConfig) error
-func (am *ActivationManager) AccessSecret(key string, actor string) (*SecretEntry, error)
-func (am *ActivationManager) RotateSecret(req *RotationRequest) (*RotationResult, error)
-func (am *ActivationManager) Status() map[string]interface{}
+
 
 ```
 
@@ -2067,27 +1746,11 @@ Memory 负责读写长期记忆和对话记忆，为代理保留可跨轮次复�
 
 ```
 type MemoryEntry struct {
-    ID        string
-    Timestamp time.Time
-    Type      string
-    Role      string
-    Content   string
-    Metadata  map[string]string
+
 }
 
 type MemoryBackend interface {
-    Init() error
-    Add(entry MemoryEntry) error
-    Get(id string) (*MemoryEntry, error)
-    Delete(id string) error
-    List() ([]MemoryEntry, error)
-    Search(query string, limit int) ([]MemoryEntry, error)
-    GetConversationHistory(limit int) ([]MemoryEntry, error)
-    AddReflection(content string, metadata map[string]string) error
-    AddFact(content string, metadata map[string]string) error
-    FormatAsMarkdown() (string, error)
-    GetStats() (map[string]int, error)
-    Close() error
+
 }
 
 type VectorBackend interface {
@@ -2116,25 +1779,14 @@ QMD 提供结构化数据表和记录读写能力，为系统保存结构化运�
 
 ```
 type ClientConfig struct {
-    BaseURL    string
-    APIToken   string
-    HTTPClient *http.Client
-    Retry      int
+
 }
 
 type Client struct {
     // cfg, httpClient
 }
 
-func NewClient(cfg ClientConfig) *Client
-func (c *Client) Ping(ctx context.Context) error
-func (c *Client) CreateTable(ctx context.Context, name string, columns []string) error
-func (c *Client) Insert(ctx context.Context, table string, record *Record) error
-func (c *Client) Get(ctx context.Context, table, id string) (*Record, error)
-func (c *Client) Update(ctx context.Context, table string, record *Record) error
-func (c *Client) Delete(ctx context.Context, table, id string) error
-func (c *Client) List(ctx context.Context, table string, limit int) ([]*Record, error)
-func (c *Client) Query(ctx context.Context, table, field string, value any, limit int) ([]*Record, error)
+
 
 ```
 
@@ -2152,23 +1804,14 @@ Audit 负责记录工具调用、审批事件和关键操作轨迹。
 
 ```
 type Event struct {
-    Timestamp time.Time
-    AgentName string
-    Action    string
-    Data      map[string]any
+
 }
 
 type Logger struct {
     // path, agentName
 }
 
-func New(path string, agentName string) *Logger
-func (l *Logger) LogTool(toolName string, input map[string]any, output string, err error)
-func (l *Logger) LogApprovalRequest(approval *Approval) error
-func (l *Logger) LogApprovalDecision(approval *Approval) error
-func (l *Logger) LogSecurityAssessment(result SecurityAssessmentResult) error
-func (l *Logger) Append(event Event) error
-func (l *Logger) Tail(limit int) ([]Event, error)
+
 
 ```
 
@@ -2190,23 +1833,14 @@ type Authenticator struct {
 }
 
 type Token struct {
-    ID        string
-    UserID    string
-    ExpiresAt time.Time
+
 }
 
 type User struct {
-    ID       string
-    Username string
-    Password string
-    Role     string
+
 }
 
-func New() *Authenticator
-func (a *Authenticator) Login(ctx context.Context, username, password string) (string, error)
-func (a *Authenticator) Validate(tokenID string) (*Token, error)
-func (a *Authenticator) Logout(tokenID string) error
-func (a *Authenticator) Register(user *User)
+
 
 type Policy struct {
     Role     string
@@ -2218,21 +1852,13 @@ type Authorizer struct {
     // policies
 }
 
-func NewAuthorizer() *Authorizer
-func (a *Authorizer) AddPolicy(policy Policy)
-func (a *Authorizer) Can(role, resource, action string) bool
+
 
 type PolicyOptions struct { /* allow/deny paths, egress, plugins 等 */ }
 type PolicyEngine struct { /* path/network/plugin policy */ }
 type PrivacyEngine struct { /* privacy domain classifier */ }
 
-func NewPolicyEngine(opts PolicyOptions) *PolicyEngine
-func NewPrivacyEngine(opts PrivacyOptions) *PrivacyEngine
-func (p *PolicyEngine) CheckReadPath(path string) error
-func (p *PolicyEngine) CheckWritePath(path string) error
-func (p *PolicyEngine) CheckCommandCwd(path string) error
-func (p *PolicyEngine) CheckEgressURL(targetURL string) error
-func (p *PolicyEngine) ValidatePluginPermissions(pluginName string, permissions []string) error
+
 
 ```
 
@@ -2250,19 +1876,13 @@ Sandbox 为工具和命令执行提供隔离边界，控制文件系统、进程
 
 ```
 type SandboxScope struct {
-    SessionID string
-    Channel   string
-    Agent     string
-    Workspace string
+
 }
 
 type SandboxManager struct {
     // cfg, workingDir, local/docker backends
 }
 
-func NewSandboxManager(cfg config.SandboxConfig, workingDir string) *SandboxManager
-func (m *SandboxManager) Enabled() bool
-func (m *SandboxManager) ResolveExecution(ctx context.Context, requestedCwd string) (string, func(context.Context, string) (*exec.Cmd, error), error)
 
 ```
 
@@ -2286,37 +1906,20 @@ type Logger struct {
 }
 
 type Config struct {
-    Level   string
-    JSON    bool
-    Output  string
-    Service string
+
 }
 
-func NewLogger(cfg Config) (*Logger, error)
-func (l *Logger) Trace(msg string, attrs ...any)
-func (l *Logger) Event(name string, attrs ...any)
-func (l *Logger) Request(method, path string, attrs ...any)
-func (l *Logger) Response(method, path string, status int, durationMs int64, attrs ...any)
-func (l *Logger) Error(msg string, attrs ...any)
-func (l *Logger) Info(msg string, attrs ...any)
+
 
 type HealthChecker struct {
     // version, checks, details
 }
 
-func NewHealthChecker(version string) *HealthChecker
-func (hc *HealthChecker) Register(name string, fn CheckFunc)
-func (hc *HealthChecker) Check(ctx context.Context) *HealthReport
-func (hc *HealthChecker) ReadyHandler() http.HandlerFunc
-func (hc *HealthChecker) LiveHandler() http.HandlerFunc
+
 
 type Registry struct { /* metrics registry */ }
 
-func NewRegistry() *Registry
-func (r *Registry) Counter(name, help string, labels map[string]string) *Counter
-func (r *Registry) Gauge(name, help string, labels map[string]string) *Gauge
-func (r *Registry) Histogram(name, help string, labels map[string]string) *Histogram
-func (r *Registry) PrometheusFormat() string
+
 
 ```
 
@@ -2334,35 +1937,11 @@ Cron Scheduler 负责定时任务调度与调度状态持久化。
 
 ```
 type Task struct {
-    ID           string
-    Name         string
-    Schedule     string
-    Command      string
-    Input        map[string]interface{}
-    Agent        string
-    Workspace    string
-    Enabled      bool
-    Timezone     string
-    MaxRetries   int
-    RetryBackoff string
-    Timeout      int
-    CreatedAt    time.Time
-    UpdatedAt    time.Time
-    LastRun      *time.Time
-    NextRun      *time.Time
+
 }
 
 type TaskRun struct {
-    ID        string
-    TaskID    string
-    StartTime time.Time
-    EndTime   *time.Time
-    Status    string
-    Result    string
-    Error     string
-    Output    string
-    Retries   int
-    Cancelled bool
+
 }
 
 type Executor interface {
@@ -2376,20 +1955,7 @@ type TaskPersister interface {
     LoadRuns() ([]*TaskRun, error)
 }
 
-func NewScheduler(executor Executor) *Scheduler
-func (s *Scheduler) SetPersister(p TaskPersister)
-func (s *Scheduler) LoadPersisted() error
-func (s *Scheduler) Start() error
-func (s *Scheduler) Stop()
-func (s *Scheduler) AddTask(task *Task) (string, error)
-func (s *Scheduler) UpdateTask(task *Task) error
-func (s *Scheduler) DeleteTask(taskID string) error
-func (s *Scheduler) RunTaskNow(taskID string) error
-func (s *Scheduler) GetTaskRuns(taskID string) []*TaskRun
-func (s *Scheduler) GetRunHistory(taskID string, limit int) []*TaskRun
-func (s *Scheduler) Stats() map[string]interface{}
-func ValidateCronExpression(expr string) (string, error)
-func NextRunTimes(schedule string, from time.Time, count int) ([]time.Time, error)
+
 
 ```
 
@@ -2407,51 +1973,28 @@ Setup / Onboard / Doctor 提供初始化引导、provider 设置和环境诊断�
 
 ```
 type OnboardOptions struct {
-    Interactive       bool
-    CheckConnectivity bool
-    Stdin             io.Reader
-    Stdout            io.Writer
+
 }
 
 type OnboardResult struct {
-    Config  *config.Config
-    Report  *Report
-    Created bool
+
 }
 
 func RunOnboarding(ctx context.Context, configPath string, opts OnboardOptions) (*OnboardResult, error)
 
 type CheckResult struct {
-    ID          string
-    Title       string
-    Severity    Severity
-    Message     string
-    Detail      string
-    Hint        string
-    Fixable     bool
-    FixAction   string
-    FixPriority int
+
 }
 
 type Report struct {
-    ConfigPath string
-    StartedAt  time.Time
-    FinishedAt time.Time
-    Checks     []CheckResult
+
 }
 
 type DoctorOptions struct {
-    CheckConnectivity bool
-    CreateMissingDirs bool
-    AutoFix           bool
+
 }
 
-func RunDoctor(ctx context.Context, configPath string, opts DoctorOptions) (*Report, *config.Config, error)
-func (r *Report) Add(check CheckResult)
-func (r *Report) ErrorCount() int
-func (r *Report) WarningCount() int
-func (r *Report) HasErrors() bool
-func (r *Report) FixAll(configPath string) ([]FixResult, error)
+
 
 ```
 
